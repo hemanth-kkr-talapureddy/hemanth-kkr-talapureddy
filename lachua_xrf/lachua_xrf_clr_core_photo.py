@@ -48,7 +48,8 @@
 #
 # References
 #   clr       : Bertrand et al. (2024) Earth-Sci. Rev. 249, 104639, Eqs. 1-2
-#   grain size: Folk & Ward (1957) J. Sediment. Petrol. 27, 3-26 (mean, phi)
+#   grain size: Folk & Ward (1957) J. Sediment. Petrol. 27, 3-26 (mean, phi,
+#               calculated here from raw Malvern files)
 #   C/N       : Meyers (1994) Chem. Geol. 114, 289-302
 # =============================================================================
 import os, re, glob
@@ -111,6 +112,15 @@ PHOTO_MAX_ROWS = 6000            # very tall scans are reduced to this many rows
 XRF_DEPTH_COL   = 'Section Depth (cm)'
 GS_SAMPLE_COL   = 'Sample'       # e.g. '15.5 - 16cm' (29A) or '13.0cm' (24A)
 GS_MEAN_COL     = 'Mean_phi'     # Folk & Ward graphic mean, in phi
+# Raw Malvern files (one 'Volume Density (%)' column per sample, sizes in the
+# first column under 'Size Classes'): the mean is CALCULATED (Folk & Ward 1957)
+#   Mz = (phi16 + phi50 + phi84) / 3, from the cumulative curve, each size
+#   taken as the LOWER edge of its class, volumes rescaled to 100 %, classes
+#   with a lower edge below GS_MIN_SIZE_UM dropped (the bins below 1 um).
+# This reproduces Mean_phi of your GUAC_29A_..._FolkWard_Stats.csv exactly
+# for all 86 samples (66 classes kept, as its N_channels_used column says).
+GS_SIZE_COL     = 'Size Classes'   # start of the size-column header
+GS_MIN_SIZE_UM  = 0.8
 VARVE_DEPTH_COL = 'Depth (in core)'
 # Carbon file: a value column takes its sample names from the nearest of these
 # columns to its LEFT (your file has one sample column per measurement block).
@@ -368,11 +378,64 @@ def read_xrf(path):
 # =============================================================================
 # STEP 4 - GRAIN SIZE
 # =============================================================================
+def folk_ward_mean_phi(sizes_um, volume):
+    """Folk & Ward (1957) graphic mean in phi from one Malvern distribution.
+    sizes_um: class sizes (lower edges, um, rising); volume: % per class."""
+    keep = sizes_um >= GS_MIN_SIZE_UM
+    s, v = sizes_um[keep], np.nan_to_num(volume[keep])
+    if v.sum() <= 0:
+        return np.nan
+    ratio = np.exp(np.mean(np.diff(np.log(s))))      # size step between classes
+    order = np.argsort(-s)                           # coarse -> fine
+    v = v[order] / v.sum() * 100                     # rescale to 100 %
+    cum = np.r_[0, np.cumsum(v)]                     # % coarser than each edge
+    phi = np.r_[-np.log2(s[order][0] * ratio / 1000), -np.log2(s[order] / 1000)]
+    return float(np.mean([np.interp(p, cum, phi) for p in (16, 50, 84)]))
+
+
+def _malvern(raw, name):
+    """Mean phi per sample from a raw Malvern sheet, or None if the sheet is
+    not laid out that way: sample names in one row, 'Size Classes' under the
+    first, then one 'Volume Density (%)' column per sample."""
+    first = raw.iloc[:, 0].astype(str).str.strip()
+    hits = first[first.str.startswith(GS_SIZE_COL)].index
+    if len(hits) == 0:
+        return None
+    h = raw.index.get_loc(hits[0])
+    if h == 0:
+        return None
+    sizes = pd.to_numeric(raw.iloc[h + 1:, 0], errors='coerce')
+    ok = sizes.notna().to_numpy()
+    s = sizes.to_numpy()[ok]
+    if len(s) < 10 or np.any(np.diff(s) <= 0):
+        raise ValueError(f'sheet "{name}": the size classes are not rising numbers')
+    rows = []
+    for j in range(1, raw.shape[1]):
+        label = raw.iat[h - 1, j]
+        if pd.isna(label) or 'volume' not in str(raw.iat[h, j]).lower():
+            continue
+        vol = pd.to_numeric(raw.iloc[h + 1:, j], errors='coerce').to_numpy()[ok]
+        rows.append(dict(sample=str(label).strip(),
+                         depth=interval_depth(label),
+                         phi=folk_ward_mean_phi(s, vol)))
+    d = pd.DataFrame(rows)
+    empty = d[d.phi.isna()]
+    if len(empty):
+        print(f'   ! {len(empty)} samples without a size distribution: '
+              f'{empty["sample"].tolist()}')
+    print(f'   grain size calculated from raw Malvern sheet "{name}": {len(d)} '
+          f'samples, {int((s >= GS_MIN_SIZE_UM).sum())} classes >= {GS_MIN_SIZE_UM} um')
+    return d.dropna()[['depth', 'phi']]
+
+
 def read_grain_size(path):
-    """Mean grain size (phi) and sample depth, from a .csv or any sheet of an
-    .xlsx. The header row (with GS_SAMPLE_COL and GS_MEAN_COL) may sit below
-    title rows. If no sheet has both columns, the code stops and prints the
-    column names it found, so you can set GS_SAMPLE_COL / GS_MEAN_COL."""
+    """Mean grain size (phi) and sample depth, from either
+      * a statistics table with GS_SAMPLE_COL and GS_MEAN_COL (csv or xlsx;
+        the header may sit below title rows), or
+      * a raw Malvern table (xlsx or csv): the mean is calculated, see
+        folk_ward_mean_phi().
+    If neither is found, the code stops and prints the first row of each
+    sheet, so you can set GS_SAMPLE_COL / GS_MEAN_COL."""
     if path.lower().endswith(('.xlsx', '.xls')):
         sheets = pd.read_excel(path, sheet_name=None, header=None)
     else:
@@ -390,10 +453,14 @@ def read_grain_size(path):
                 if len(d):
                     print(f'   grain size read from sheet "{name}", header row {i + 1}')
                     return d.groupby('depth', as_index=False).mean()  # repeats -> mean
-        seen[name] = [str(v).strip() for v in raw.iloc[0] if pd.notna(v)][:25] \
+        d = _malvern(raw, name)
+        if d is not None and len(d):
+            return d.groupby('depth', as_index=False).mean()          # repeats -> mean
+        seen[name] = [str(v).strip() for v in raw.iloc[0] if pd.notna(v)][:12] \
             if len(raw) else []
     raise KeyError(f'{os.path.basename(path)}: no sheet has the columns '
-                   f'"{GS_SAMPLE_COL}" and "{GS_MEAN_COL}". First row of each sheet: '
+                   f'"{GS_SAMPLE_COL}" and "{GS_MEAN_COL}", and no raw Malvern table '
+                   f'("{GS_SIZE_COL}" in the first column). First row of each sheet: '
                    f'{seen}. Set GS_SAMPLE_COL and GS_MEAN_COL in Cell 1 to your names.')
 
 
