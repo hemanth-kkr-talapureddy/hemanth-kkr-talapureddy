@@ -1,7 +1,8 @@
 # =============================================================================
 # Lachua (GUAC-24A-1G, GUAC-29A-1G)
 #   core photo | magnetic susceptibility | mean grain size | clr of 10 XRF
-#   elements | XRF log-ratios, with every event shaded in its event colour
+#   elements | XRF log-ratios (incl. carbonate vs detrital enrichment), with
+#   every event shaded in its event colour
 #
 # INPUT FILES (nothing is typed into this code; found by words in the name):
 #   1. GUAC-24A-1G-1_RepoOG.xlsx, GUAC-29A-1G-1_RepoOG.xlsx   XRF counts
@@ -22,13 +23,19 @@
 #
 # PANELS, left to right
 #   Core photo | MS (SI x 10^-5) | Mean grain size (phi, reversed: coarser to
-#   the right) | clr: Mn | Al Si K Ti Fe Zr | Ca Sr S | ln(Mn/Fe) ln(Ti/Ca)
-#   ln(Zr/K)
+#   the right) | clr: Mn | Al Si K Ti Fe Zr | Ca Sr S |
+#   log-ratios: ln(Mn/Fe) ln(Ti/Ca) ln(Zr/K) |
+#   carbonate enrichment: ln(Ca/Ti) ln(Ca/Rb) |
+#   detrital enrichment : ln(Zr/Rb) ln(Rb/Al) ln(Rb/Sr)
 #
 # THE RULES
 #   * depth axis of each core: first -> last 'Depth (in core)' in the varve file
-#   * ONE depth scale (1 cm paper per cm core), same panel widths and same x
-#     range per panel in both cores, all text 24 pt
+#   * SAME SCALES IN BOTH CORES: 1 cm of paper per 1 cm of core for the photo
+#     and every panel, and for each panel the same width, x range and tick
+#     numbers in 24A and 29A (checked by check_same_scales before saving).
+#     Different sampling steps (MS and XRF every 5 mm, grain size as sampled)
+#     are drawn at their own depths on that one depth scale.
+#   * all text 24 pt
 #   * MS: one line through every measurement; GS and XRF: a dot at every sample
 #   * clr = ln(x) - mean ln(x) over the 10 elements (Bertrand et al. 2024);
 #     log-ratios = ln(a/b) of raw counts; a zero count is replaced by half the
@@ -105,14 +112,23 @@ CLR_GROUPS = [
     ('Authigenic',            ['Ca', 'Sr', 'S']),
 ]
 CLR_ELEMENTS = [el for _, els in CLR_GROUPS for el in els]
-RATIOS = [('Mn', 'Fe'), ('Ti', 'Ca'), ('Zr', 'K')]       # ln(a/b), raw counts
+# ln(a/b) of raw counts, drawn as groups of panels (group name, ratios)
+RATIO_GROUPS = [
+    ('Log-ratios',           [('Mn', 'Fe'), ('Ti', 'Ca'), ('Zr', 'K')]),
+    ('Carbonate enrichment', [('Ca', 'Ti'), ('Ca', 'Rb')]),
+    ('Detrital enrichment',  [('Zr', 'Rb'), ('Rb', 'Al'), ('Rb', 'Sr')]),
+]
+RATIOS = [r for _, rs in RATIO_GROUPS for r in rs]
 
 # ---- COLOURS -----------------------------------------------------------------
 ELEMENT_COLORS = {'Si': '#4299e1', 'K': '#dd6b20', 'Ca': '#2b6cb0', 'Ti': '#2c7a7b',
                   'Mn': '#38a169', 'Fe': '#c05621', 'Sr': '#805ad5', 'Zr': '#b83280',
                   'S': '#975a16', 'Al': '#5a67d8'}
 RATIO_COLORS = {('Mn', 'Fe'): '#2f855a', ('Ti', 'Ca'): '#285e61',
-                ('Zr', 'K'): '#97266d'}
+                ('Zr', 'K'): '#97266d',
+                ('Ca', 'Ti'): '#2b6cb0', ('Ca', 'Rb'): '#2c5282',      # carbonate
+                ('Zr', 'Rb'): '#b83280', ('Rb', 'Al'): '#9c4221',      # detrital
+                ('Rb', 'Sr'): '#744210'}
 MS_COLOR = '#2d3748'
 GS_COLOR = '#4a5568'
 _TABLE = ['#f6a362', '#2a9f8f', '#ebc56b', '#6e8fae',     # your event colour
@@ -505,10 +521,11 @@ def panel_list(ms_unit):
             panels.append(dict(key=f'{el}_clr', data='xrf', col=f'{el}_clr',
                                label=f'{el}\n(clr)', color=ELEMENT_COLORS[el],
                                group=group, dots=True))
-    for a, b in RATIOS:
-        panels.append(dict(key=f'ln_{a}_{b}', data='xrf', col=f'ln_{a}_{b}',
-                           label=f'ln({a}/{b})', color=RATIO_COLORS[(a, b)],
-                           group='Log-ratios', dots=True))
+    for group, rs in RATIO_GROUPS:
+        for a, b in rs:
+            panels.append(dict(key=f'ln_{a}_{b}', data='xrf', col=f'ln_{a}_{b}',
+                               label=f'ln({a}/{b})', color=RATIO_COLORS[(a, b)],
+                               group=group, dots=True))
     return panels
 
 
@@ -731,6 +748,35 @@ def check_figure(core, fig, pax, axes, panels, data, photo_depths, ev,
           f'per panel at the right depths and colours, all text {FONT_PT} pt')
 
 
+def scale_of(fig, pax, axes, panels, depth_range):
+    """Everything that sets the scale of one figure: cm of paper per cm of
+    core, photo and panel widths (cm), and each panel's x range and labelled
+    ticks."""
+    fig_w, fig_h = fig.get_size_inches() / CM
+    top, bottom = depth_range
+    out = {'depth cm per cm': round(pax.get_position().height * fig_h / (bottom - top), 9),
+           'photo width cm': round(pax.get_position().width * fig_w, 9)}
+    for ax, p in zip(axes, panels):
+        lo, hi = ax.get_xlim()
+        ticks = [round(v, 9) for v in ax.get_xticks() if min(lo, hi) - 1e-9 <= v <= max(lo, hi) + 1e-9]
+        out[p['key']] = (round(lo, 9), round(hi, 9), round(ax.get_position().width * fig_w, 9),
+                         tuple(ticks))
+    return out
+
+
+def check_same_scales(scales):
+    """Stop unless every core has the same depth scale and, panel by panel,
+    the same x range, panel width and tick numbers."""
+    (c1, s1), (c2, s2) = list(scales.items())
+    bad = [k for k in s1 if s1[k] != s2.get(k)]
+    if bad:
+        raise AssertionError(f'{c1} and {c2} have different scales in {bad}: '
+                             f'{[(s1[k], s2.get(k)) for k in bad]}')
+    print(f'   SAME SCALES in {c1} and {c2}: depth {s1["depth cm per cm"]:g} cm per cm '
+          f'of core, and the same x range, width and tick numbers in all '
+          f'{len(s1) - 2} panels')
+
+
 def _in_notebook():
     try:
         from IPython import get_ipython
@@ -782,11 +828,16 @@ def main():
         xlims[p['key']] = (v.min(), v.max())
 
     for with_events, bg in ((True, 'events'), (False, 'lines')):
-        for core, c in cores.items():
+        figs, scales = {}, {}
+        for core, c in cores.items():                               # draw + check
             fig, pax, axes = draw_core(core, c['data'], c['photo'], c['pdep'], c['ev'],
                                        panels, xlims, c['rng'], with_events)
             check_figure(core, fig, pax, axes, panels, c['data'], c['pdep'], c['ev'],
                          c['rng'], with_events)
+            scales[core] = scale_of(fig, pax, axes, panels, c['rng'])
+            figs[core] = fig
+        check_same_scales(scales)                    # both cores, before saving
+        for core, fig in figs.items():                              # save
             name = f'{core}_photo_MS_GS_XRF_{bg}'
             for ext in ('png', 'pdf'):
                 fig.savefig(os.path.join(OUT_DIR, f'{name}.{ext}'), dpi=DPI)
